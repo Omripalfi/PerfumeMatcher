@@ -1,0 +1,9 @@
+{
+  "rules": {
+    ".read": true,
+    ".write": false,
+    "users": {
+      ".write": true
+    }
+  }
+}

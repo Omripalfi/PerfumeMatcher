@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="navy">#1F2A44</color>
+    <color name="navy_light">#2E3C5E</color>
+    <color name="gold">#C8963E</color>
+    <color name="gold_light">#F3E3C0</color>
+    <color name="background">#F7F5F0</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="outline">#E4DFD3</color>
+    <color name="text_primary">#1B1F2A</color>
+    <color name="text_secondary">#6B7280</color>
+    <color name="heart">#D64550</color>
+    <color name="white">#FFFFFFFF</color>
+    <color name="title">#1F2A44</color>
+    <color name="chip_checked">#F3E3C0</color>
+</resources>
