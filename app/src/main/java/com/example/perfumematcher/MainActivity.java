@@ -7,10 +7,13 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
 import android.text.TextWatcher;
+import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
@@ -36,6 +39,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -48,16 +52,14 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
-/** המסך הראשי: מוריד את הבשמים מ-Firebase, מציג את התוצאות, ופותח חלונית סינון. */
+/** המסך הראשי: טוען בשמים מ-Firebase, חיפוש וסינון פשוטים (כן/לא), ושמירה מ-ScentRev ל-api_cache. */
 public class MainActivity extends AppCompatActivity {
-    private static final int PAGE = 3000;     // כמה בשמים מורידים בכל בקשה
+    private static final int PAGE = 3000;
     private static final int MAX_SHOWN = 200;
 
-    // תווים מוכנים ללחיצה (תווית בעברית = המונח באנגלית כפי שמופיע בנתונים)
     private static final String QUICK = "וניל=vanilla,ורד=rose,עוד=oud,ענבר=amber,מוסק=musk,לבנדר=lavender,"
             + "ברגמוט=bergamot,סנדל=sandalwood,יסמין=jasmine,קפה=coffee,פטצולי=patchouli,קינמון=cinnamon,"
             + "תפוז=orange,עור=leather";
-    // מילון עברית -> אנגלית להקלדה בעברית
     private static final String HEBREW = QUICK + ",לימון=lemon,הל=cardamom,פלפל=pepper,טבק=tobacco,תפוח=apple,"
             + "אגס=pear,אפרסק=peach,קוקוס=coconut,דובדבן=cherry,תות=strawberry,פטל=raspberry,מנטה=mint,"
             + "אירוס=iris,ליים=lime,אשכולית=grapefruit,מנדרינה=mandarin,קרמל=caramel,דבש=honey,שקד=almond,"
@@ -73,21 +75,31 @@ public class MainActivity extends AppCompatActivity {
     private final Set<String> favs = new HashSet<>();
     private PerfumeAdapter adapter;
 
+    // מונע כפילויות ועוקב אחרי בשמים שהגיעו מ-ScentRev כדי שיופיעו מיד
+    private final Set<String> knownIds = new HashSet<>();
+    private final Set<String> knownNames = new HashSet<>();
+    private final Map<String, String> knownNameToId = new HashMap<>();
+    private final Set<String> apiIds = new HashSet<>();
+    private final Set<String> justAddedIds = new HashSet<>();
+    private String lastApiQuery = "";
+    private final Object cacheLock = new Object();
+    private boolean apiCacheListening = false;
+
     // ----- מצב הסינון -----
     private final Set<Integer> seasons = new TreeSet<>();
-    private int time = 0;                                  // 0 הכל, 1 בוקר, 2 ערב
-    private final Set<String> genders = new HashSet<>();   // men / women / unisex
-    private final List<String> notes = new ArrayList<>();  // לפי עדיפות: הראשון הכי חשוב
+    private int time = 0;
+    private final Set<String> genders = new HashSet<>();
+    private final List<String> notes = new ArrayList<>();
     private boolean onlyFavs = false;
-    private final Set<String> brands = new LinkedHashSet<>(); // בתי בישום שנבחרו
-    private String query = "";                              // חיפוש חופשי לפי שם/מותג
+    private final Set<String> brands = new LinkedHashSet<>();
+    private String query = "";
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     // ----- חיפוש תווים -----
-    private final List<String> vocab = new ArrayList<>();  // התווים שקיימים במסד, מהנפוץ לנדיר
+    private final List<String> vocab = new ArrayList<>();
     private final Map<String, String> heToEn = new LinkedHashMap<>();
     private final Map<String, String> enToHe = new HashMap<>();
-    private final List<String> brandList = new ArrayList<>();            // מותגים, מהנפוץ לנדיר
+    private final List<String> brandList = new ArrayList<>();
     private final Map<String, Integer> brandCount = new HashMap<>();
 
     @Override
@@ -107,23 +119,36 @@ public class MainActivity extends AppCompatActivity {
         b.rvResults.setLayoutManager(new LinearLayoutManager(this));
         b.rvResults.setAdapter(adapter);
 
-        // בהתחלה אין שום סינון פעיל
-
-        // חיפוש חופשי: שם בושם (מדויק או חלקי) או מותג
         b.etSearch.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int c, int d) { }
             @Override public void onTextChanged(CharSequence s, int a, int c, int d) { }
             @Override public void afterTextChanged(Editable s) {
                 query = s.toString().trim();
+                if (!cleanText(query).equals(lastApiQuery)) {
+                    justAddedIds.clear();
+                    lastApiQuery = "";
+                }
                 handler.removeCallbacks(searchRun);
                 handler.postDelayed(searchRun, 200);
             }
         });
+
+        // לחיצה על "חפש" במקלדת: אם לא נמצא מקומית - מחפש ב-ScentRev
         b.etSearch.setOnEditorActionListener((v, actionId, e) -> {
-            hideKeyboard(b.etSearch);
-            return true;
+            if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+                hideKeyboard(b.etSearch);
+                handler.removeCallbacks(searchRun);
+                int count = refresh();
+                if (count == 0 && !query.isEmpty()) searchInApi();
+                return true;
+            }
+            return false;
         });
 
+        b.btnSearchApi.setOnClickListener(v -> {
+            hideKeyboard(b.etSearch);
+            searchInApi();
+        });
         b.btnFavs.setOnClickListener(v -> startActivity(new Intent(this, FavoritesActivity.class)));
         b.btnFilter.setOnClickListener(v -> showFilters());
         b.btnReset.setOnClickListener(v -> resetAll());
@@ -133,52 +158,57 @@ public class MainActivity extends AppCompatActivity {
         loadData();
     }
 
-    // ================= סינון ודירוג =================
+    // ================= סינון וחיפוש פשוטים (כן/לא) =================
 
     private final Runnable searchRun = this::refresh;
 
-    private void refresh() {
-        if (all.isEmpty()) return;
+    private int refresh() {
+        if (all.isEmpty()) return 0;
 
-        // בחיפוש טקסט מציגים את הבושם גם אם הוא לא מתאים לעונה/שעה הנוכחית
         String q = Perfume.norm(query);
         boolean searching = !q.isEmpty();
+        boolean hasJustAdded = searching && !justAddedIds.isEmpty()
+                && cleanText(query).equals(lastApiQuery);
         Set<Integer> useSeasons = searching ? Collections.<Integer>emptySet() : seasons;
         int useTime = searching ? 0 : time;
 
         List<Perfume> out = new ArrayList<>();
         for (Perfume p : all) {
-            if (onlyFavs && !favs.contains(p.id)) continue;
-            if (!brands.isEmpty() && !brands.contains(p.brand)) continue;
-            p.sRank = 0;
-            if (searching) {
-                p.sRank = p.searchRank(q);
-                if (p.sRank < 0) continue;
+            boolean isJustAdded = hasJustAdded && justAddedIds.contains(p.id);
+            if (!isJustAdded) {
+                if (onlyFavs && !favs.contains(p.id)) continue;
+                if (!brands.isEmpty() && !brands.contains(p.brand)) continue;
+                if (searching) {
+                    boolean found = p.matchesSearch(q);
+                    // גיבוי פשוט לבשמים מה-API: בודק אם המילים מופיעות במותג + שם (בלי ניקוד כמו é)
+                    if (!found && isApiPerfume(p)) {
+                        found = matchesBrandAndName(p, query);
+                    }
+                    if (!found) continue;
+                }
+                if (!p.matchesFilters(useSeasons, useTime, genders, notes)) continue;
             }
-            double s = p.score(useSeasons, useTime, genders, notes);
-            if (s >= 0) {
-                p.match = s;
-                p.noteRank = p.noteProfile(notes);
-                out.add(p);
-            }
+            out.add(p);
         }
-        // 1) לפי עדיפות התווים: קודם הבשמים שהתו הראשון בולט בהם, אחר כך השני וכו'
-        // 2) בין שווים - התאמה לעונה/שעה, ואז הכי פופולרי (לפי מספר הדירוגים)
+
+        // מיון פשוט: בשמים שזה עתה נוספו מ-ScentRev ראשונים, ואז לפי כמות דירוגים
         Collections.sort(out, (x, y) -> {
-            if (x.sRank != y.sRank) return Integer.compare(y.sRank, x.sRank);   // שם מדויק קודם
-            for (int i = 0; i < x.noteRank.length; i++) {
-                int c = Double.compare(y.noteRank[i], x.noteRank[i]);
-                if (c != 0) return c;
+            if (hasJustAdded) {
+                boolean xNew = justAddedIds.contains(x.id);
+                boolean yNew = justAddedIds.contains(y.id);
+                if (xNew != yNew) return xNew ? -1 : 1;
             }
-            if (x.match != y.match) return Double.compare(y.match, x.match);
             return Integer.compare(y.ratingCount, x.ratingCount);
         });
 
         int total = out.size();
         adapter.setItems(total > MAX_SHOWN ? new ArrayList<>(out.subList(0, MAX_SHOWN)) : out);
         b.rvResults.scrollToPosition(0);
-        b.tvCount.setText(total == 0 ? "לא נמצאו בשמים מתאימים - נסו להסיר מסנן"
+        b.tvCount.setText(total == 0 ? "לא נמצאו בשמים מתאימים"
                 : total + " בשמים" + (total > MAX_SHOWN ? " (מוצגים " + MAX_SHOWN + " הראשונים)" : ""));
+
+        // מראה את כפתור ה-ScentRev כשכותבים שם בחיפוש
+        b.btnSearchApi.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
 
         updateActiveChips();
         if (sheet != null) {
@@ -186,12 +216,36 @@ public class MainActivity extends AppCompatActivity {
             updateBrandUi();
             sheet.btnShow.setText(total == 0 ? "אין בשמים מתאימים" : "הצג " + total + " בשמים");
         }
+        return total;
     }
 
-    /** הצ'יפים שמתחת לכפתור הסינון: כל סינון פעיל, ואפשר להסיר אותו בלחיצה על ה-X. */
+    private boolean isApiPerfume(Perfume p) {
+        return p.id != null && (apiIds.contains(p.id) || p.id.startsWith("sr_"));
+    }
+
+    /** מנקה אותיות מיוחדות (כמו é -> e) וסימני פיסוק כדי לשפר חיפוש מותג + שם */
+    private static String cleanText(String s) {
+        if (s == null) return "";
+        String n = Normalizer.normalize(s, Normalizer.Form.NFD)
+                .replaceAll("\\p{M}+", "")
+                .toLowerCase(Locale.ROOT);
+        return n.replaceAll("[^a-z0-9\\u0590-\\u05ff]+", " ").trim();
+    }
+
+    /** בדיקה פשוטה (כן/לא) אם כל המילים שהוקלדו נמצאות במותג או בשם הבושם */
+    private boolean matchesBrandAndName(Perfume p, String rawQuery) {
+        String cq = cleanText(rawQuery);
+        if (cq.isEmpty()) return false;
+        String full = (cleanText(p.brand) + " " + cleanText(p.name)).trim();
+        for (String token : cq.split(" ")) {
+            if (!token.isEmpty() && !full.contains(token)) return false;
+        }
+        return true;
+    }
+
     private void updateActiveChips() {
         b.chipGroupActive.removeAllViews();
-        boolean searching = !query.isEmpty();   // בחיפוש טקסט עונה/שעה לא משפיעות
+        boolean searching = !query.isEmpty();
         if (!searching) {
             for (int s : seasons) addActive("עונה: " + Perfume.SEASONS[s], () -> seasons.remove(s));
         }
@@ -204,8 +258,7 @@ public class MainActivity extends AppCompatActivity {
         if (onlyFavs) addActive("מועדפים", () -> onlyFavs = false);
         for (int i = 0; i < notes.size(); i++) {
             int idx = i;
-            String text = notes.size() > 1 ? (i + 1) + " · " + label(notes.get(i)) : label(notes.get(i));
-            addActive(text, () -> notes.remove(idx));
+            addActive(label(notes.get(i)), () -> notes.remove(idx));
         }
 
         int n = b.chipGroupActive.getChildCount();
@@ -232,6 +285,8 @@ public class MainActivity extends AppCompatActivity {
         notes.clear();
         brands.clear();
         onlyFavs = false;
+        justAddedIds.clear();
+        lastApiQuery = "";
         b.etSearch.setText("");
         query = "";
         syncChips();
@@ -263,7 +318,6 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void setupSheet() {
-        // תווים מוכנים: לחיצה מוסיפה לרשימה
         for (String pair : QUICK.split(",")) {
             String[] kv = pair.split("=");
             Chip c = (Chip) getLayoutInflater().inflate(R.layout.chip_assist, sheet.chipGroupQuick, false);
@@ -271,22 +325,16 @@ public class MainActivity extends AppCompatActivity {
             c.setOnClickListener(v -> addNote(kv[1]));
             sheet.chipGroupQuick.addView(c);
         }
-
-        // חיפוש תווים: מציג הצעות מתוך התווים שקיימים במסד (בלי לחשב את כל הרשימה בזמן ההקלדה)
         sheet.etNoteSearch.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int c, int d) { }
             @Override public void onTextChanged(CharSequence s, int a, int c, int d) { }
             @Override public void afterTextChanged(Editable s) { showSuggestions(s.toString()); }
         });
-
-        // חיפוש מותג: הצעות מתוך בתי הבישום שקיימים במסד
         sheet.etBrandSearch.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int c, int d) { }
             @Override public void onTextChanged(CharSequence s, int a, int c, int d) { }
             @Override public void afterTextChanged(Editable s) { showBrandSuggestions(s.toString()); }
         });
-
-        // כל הצ'יפים של הסינון
         Chip[] filterChips = {sheet.chipSpring, sheet.chipSummer, sheet.chipAutumn, sheet.chipWinter,
                 sheet.chipDay, sheet.chipNight, sheet.chipMen, sheet.chipWomen, sheet.chipUnisex,
                 sheet.chipFav};
@@ -301,7 +349,6 @@ public class MainActivity extends AppCompatActivity {
         sheet.btnShow.setOnClickListener(v -> sheetDialog.dismiss());
     }
 
-    /** מעתיק את הבחירות מהצ'יפים למשתנים. */
     private void readChips() {
         seasons.clear();
         if (sheet.chipSpring.isChecked()) seasons.add(0);
@@ -316,7 +363,6 @@ public class MainActivity extends AppCompatActivity {
         onlyFavs = sheet.chipFav.isChecked();
     }
 
-    /** מעתיק את המשתנים לצ'יפים (אחרי איפוס או הסרה מהסרגל העליון). */
     private void syncChips() {
         if (sheet == null) return;
         syncing = true;
@@ -339,11 +385,11 @@ public class MainActivity extends AppCompatActivity {
         if (q.isEmpty()) return;
 
         List<String> found = new ArrayList<>();
-        if (q.charAt(0) >= '\u0590' && q.charAt(0) <= '\u05FF') {      // הקלדה בעברית
+        if (q.charAt(0) >= '\u0590' && q.charAt(0) <= '\u05FF') {
             for (Map.Entry<String, String> e : heToEn.entrySet()) {
                 if (e.getKey().startsWith(q) && found.size() < 5) found.add(e.getValue());
             }
-        } else {                                                        // הקלדה באנגלית
+        } else {
             for (String v : vocab) {
                 if (v.startsWith(q) || v.contains(" " + q)) found.add(v);
                 if (found.size() >= 5) break;
@@ -398,7 +444,6 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** המותגים שנבחרו, כצ'יפים שאפשר להסיר. */
     private void updateBrandUi() {
         sheet.chipGroupBrands.removeAllViews();
         for (String br : brands) {
@@ -414,32 +459,21 @@ public class MainActivity extends AppCompatActivity {
 
     private void addNote(String term) {
         if (!notes.contains(term)) notes.add(term);
-        sheet.etNoteSearch.setText("");   // מנקה גם את ההצעות
+        sheet.etNoteSearch.setText("");
         refresh();
     }
 
-    /** הרשימה "הסדר שלכם": התו הראשון הכי חשוב, עם חיצים לשינוי עדיפות. */
     private void updateNotesUi() {
         sheet.llNotes.removeAllViews();
-        sheet.tvNotesHint.setVisibility(notes.isEmpty() ? View.GONE : View.VISIBLE);
+        sheet.tvNotesHint.setVisibility(View.GONE);
 
         for (int i = 0; i < notes.size(); i++) {
             int idx = i;
             RowNoteBinding r = RowNoteBinding.inflate(getLayoutInflater(), sheet.llNotes, false);
             r.tvIndex.setText(String.valueOf(i + 1));
             r.tvNote.setText(label(notes.get(i)));
-            r.btnUp.setEnabled(i > 0);
-            r.btnUp.setAlpha(i > 0 ? 1f : 0.25f);
-            r.btnDown.setEnabled(i < notes.size() - 1);
-            r.btnDown.setAlpha(i < notes.size() - 1 ? 1f : 0.25f);
-            r.btnUp.setOnClickListener(v -> {
-                Collections.swap(notes, idx, idx - 1);
-                refresh();
-            });
-            r.btnDown.setOnClickListener(v -> {
-                Collections.swap(notes, idx, idx + 1);
-                refresh();
-            });
+            r.btnUp.setVisibility(View.GONE);
+            r.btnDown.setVisibility(View.GONE);
             r.btnRemove.setOnClickListener(v -> {
                 notes.remove(idx);
                 refresh();
@@ -453,7 +487,6 @@ public class MainActivity extends AppCompatActivity {
         if (imm != null) imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
     }
 
-    /** אוסף את כל התווים שקיימים במסד (עם ספירה) כדי להציע אותם בחיפוש. */
     private void buildVocab() {
         List<Perfume> snapshot = new ArrayList<>(all);
         new Thread(() -> {
@@ -488,7 +521,7 @@ public class MainActivity extends AppCompatActivity {
         }).start();
     }
 
-    // ================= מועדפים (קריאה וכתיבה ל-Firebase) =================
+    // ================= מועדפים =================
 
     private void listenToFavorites() {
         PerfumeApp.favorites(this).addValueEventListener(new ValueEventListener() {
@@ -517,10 +550,10 @@ public class MainActivity extends AppCompatActivity {
         startActivity(i);
     }
 
-    // ================= טעינת הנתונים =================
+    // ================= טעינת הנתונים מ-Firebase וממטמון מקומי =================
 
     private File cacheFile() {
-        return new File(getFilesDir(), "perfumes_v4.bin");
+        return new File(getFilesDir(), "perfumes_v5.bin");
     }
 
     private void loadData() {
@@ -530,7 +563,6 @@ public class MainActivity extends AppCompatActivity {
         b.btnRetry.setVisibility(View.GONE);
         b.tvLoading.setText("טוען בשמים...");
 
-        // קודם מנסים את העותק השמור במכשיר (מהיר), ואם אין - מורידים מ-Firebase
         new Thread(() -> {
             List<Perfume> cached = readCache();
             runOnUiThread(() -> {
@@ -546,7 +578,6 @@ public class MainActivity extends AppCompatActivity {
 
     private void startDownload() {
         FirebaseDatabase db = FirebaseDatabase.getInstance();
-        // הבשמים יכולים לשבת בצומת "perfumes" או ישירות בשורש
         db.getReference("perfumes").limitToFirst(1).addListenerForSingleValueEvent(new ValueEventListener() {
             @Override
             public void onDataChange(@NonNull DataSnapshot s) {
@@ -560,7 +591,6 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
-    /** מוריד 3000 בשמים בכל פעם, עד שנגמרים. */
     private void loadPage(DatabaseReference base, String startKey) {
         Query q = startKey == null ? base.orderByKey().limitToFirst(PAGE)
                 : base.orderByKey().startAt(startKey).limitToFirst(PAGE + 1);
@@ -600,15 +630,17 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         b.loadingBox.setVisibility(View.GONE);
-        PerfumeApp.all = all;   // משתף את הרשימה עם מסך המועדפים ועם "בשמים דומים"
+        indexExisting();
+        PerfumeApp.all = all;
         buildVocab();
         refresh();
+        listenToApiCache();
     }
 
     private void showError(DatabaseError e) {
         b.progress.setVisibility(View.GONE);
         b.tvLoading.setText("שגיאה בטעינה: " + e.getMessage()
-                + "\nבדקו חיבור לאינטרנט ושחוקי האבטחה ב-Firebase הודבקו (SETUP.md)");
+                + "\nבדקו חיבור לאינטרנט ושחוקי האבטחה ב-Firebase הודבקו");
         b.btnRetry.setVisibility(View.VISIBLE);
     }
 
@@ -626,12 +658,210 @@ public class MainActivity extends AppCompatActivity {
     private void saveCache() {
         List<Perfume> copy = new ArrayList<>(all);
         new Thread(() -> {
-            try (ObjectOutputStream out = new ObjectOutputStream(
-                    new BufferedOutputStream(new FileOutputStream(cacheFile())))) {
-                out.writeObject(copy);
-            } catch (Exception ignored) {
-                cacheFile().delete();
+            synchronized (cacheLock) {
+                File tmp = new File(getFilesDir(), "perfumes_v5.tmp");
+                File target = cacheFile();
+                try (ObjectOutputStream out = new ObjectOutputStream(
+                        new BufferedOutputStream(new FileOutputStream(tmp)))) {
+                    out.writeObject(copy);
+                    out.flush();
+                } catch (Exception ignored) {
+                    tmp.delete();
+                    return;
+                }
+                if (!tmp.renameTo(target)) {
+                    target.delete();
+                    tmp.renameTo(target);
+                }
             }
         }).start();
+    }
+
+    // ================= ה-API הנוסף (ScentRev) ושמירה ב-Firebase =================
+
+    /** רושם את כל ה-ID והשמות שכבר טענו כדי למנוע כפילויות */
+    private void indexExisting() {
+        knownIds.clear();
+        knownNames.clear();
+        knownNameToId.clear();
+        apiIds.clear();
+        for (Perfume p : all) {
+            if (p.id != null) knownIds.add(p.id);
+            String nk = cleanText(p.brand) + "|" + cleanText(p.name);
+            knownNames.add(nk);
+            if (p.id != null) {
+                knownNameToId.put(nk, p.id);
+                if (p.id.startsWith("sr_")) apiIds.add(p.id);
+            }
+        }
+    }
+
+    /** מאזין לצומת api_cache ב-Firebase ומוסיף למסך אוטומטית כל בושם חדש שנשמר שם */
+    private void listenToApiCache() {
+        if (apiCacheListening) return;
+        apiCacheListening = true;
+
+        FirebaseDatabase.getInstance().getReference("api_cache")
+                .addValueEventListener(new ValueEventListener() {
+                    @Override
+                    public void onDataChange(@NonNull DataSnapshot snapshot) {
+                        if (isFinishing() || isDestroyed()) return;
+                        boolean added = false;
+                        boolean needsRefresh = false;
+                        int nullCount = 0;
+
+                        for (DataSnapshot c : snapshot.getChildren()) {
+                            Perfume p = Perfume.from(c);
+                            if (p == null) {
+                                nullCount++;
+                                Log.w("ApiCache", "Perfume.from returned null for key=" + c.getKey() + " val=" + c.getValue());
+                                continue;
+                            }
+                            if (p.id != null) apiIds.add(p.id);
+                            String nk = cleanText(p.brand) + "|" + cleanText(p.name);
+                            if (knownIds.contains(p.id) || knownNames.contains(nk)) {
+                                if (p.id != null && justAddedIds.contains(p.id)) needsRefresh = true;
+                                continue;
+                            }
+                            p.prepareSearch();
+                            if (p.id != null) {
+                                knownIds.add(p.id);
+                                knownNameToId.put(nk, p.id);
+                            }
+                            knownNames.add(nk);
+                            all.add(p);
+                            added = true;
+                            needsRefresh = true;
+                        }
+
+                        if (nullCount > 0) {
+                            Log.w("ApiCache", "Skipped " + nullCount + " invalid entries from api_cache");
+                            Toast.makeText(MainActivity.this,
+                                    "לא הצלחתי לקרוא " + nullCount + " בשמים מ-api_cache (בדוק Logcat: ApiCache)",
+                                    Toast.LENGTH_LONG).show();
+                        }
+
+                        if (added) {
+                            PerfumeApp.all = all;
+                            saveCache();
+                            buildVocab();
+                        }
+                        if (needsRefresh) {
+                            refresh();
+                        }
+                    }
+
+                    @Override
+                    public void onCancelled(@NonNull DatabaseError error) {
+                        Log.e("ApiCache", "Read api_cache failed: " + error.getMessage());
+                        if (!isFinishing() && !isDestroyed()) {
+                            Toast.makeText(MainActivity.this,
+                                    "אין הרשאה לקרוא את api_cache ב-Firebase: " + error.getMessage(),
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+    }
+
+    /** שואל את ScentRev לפי השם שהוקלד ושומר כל בושם חדש ב-api_cache ב-Firebase */
+    private void searchInApi() {
+        if (query.isEmpty()) return;
+        b.btnSearchApi.setEnabled(false);
+        b.btnSearchApi.setText("מחפש ב-ScentRev...");
+        String reqQuery = cleanText(query);
+
+        ScentRevApi.search(query, new ScentRevApi.Callback() {
+            @Override
+            public void onSuccess(List<ScentRevApi.PerfumeItem> results) {
+                if (isFinishing() || isDestroyed()) return;
+                DatabaseReference cacheRef = FirebaseDatabase.getInstance().getReference("api_cache");
+                Set<String> addedNow = new HashSet<>();
+                List<String> toWriteIds = new ArrayList<>();
+                List<ScentRevApi.PerfumeItem> toWriteItems = new ArrayList<>();
+
+                justAddedIds.clear();
+                lastApiQuery = reqQuery;
+
+                for (ScentRevApi.PerfumeItem item : results) {
+                    Map<String, Object> map = item.fields;
+                    String brand = String.valueOf(map.get("Brand"));
+                    String name = String.valueOf(map.get("Perfume"));
+                    String nk = cleanText(brand) + "|" + cleanText(name);
+                    String id = "sr_" + cleanText(brand + " " + name).replace(' ', '_');
+                    if (id.equals("sr_")) continue;
+
+                    // גם אם הבושם כבר במאגר — מציגים אותו מיד בראש התוצאות
+                    String existingId = knownNameToId.get(nk);
+                    justAddedIds.add(existingId != null ? existingId : id);
+
+                    if (knownNames.contains(nk) || knownIds.contains(id) || !addedNow.add(nk)) {
+                        continue;
+                    }
+                    toWriteIds.add(id);
+                    toWriteItems.add(item);
+                }
+
+                if (toWriteIds.isEmpty()) {
+                    b.btnSearchApi.setEnabled(true);
+                    b.btnSearchApi.setText("לא מצאת? חפש ב-ScentRev");
+                    refresh();
+                    Toast.makeText(MainActivity.this,
+                            results.isEmpty() ? "לא נמצאו בשמים ב-ScentRev" : "הבשמים כבר קיימים אצלך",
+                            Toast.LENGTH_SHORT).show();
+                    return;
+                }
+
+                final int totalToSave = toWriteIds.size();
+                final int[] savedOk = {0};
+                final int[] savedFail = {0};
+                final String[] lastError = {""};
+
+                for (int i = 0; i < totalToSave; i++) {
+                    final String id = toWriteIds.get(i);
+                    Map<String, Object> map = toWriteItems.get(i).fields;
+
+                    cacheRef.child(id).setValue(map)
+                            .addOnSuccessListener(unused -> {
+                                savedOk[0]++;
+                                if (savedOk[0] + savedFail[0] == totalToSave) {
+                                    finishApiSave(savedOk[0], savedFail[0], lastError[0]);
+                                }
+                            })
+                            .addOnFailureListener(e -> {
+                                savedFail[0]++;
+                                justAddedIds.remove(id);
+                                lastError[0] = e.getMessage() == null ? "Permission denied" : e.getMessage();
+                                Log.e("ApiCache", "Write failed for " + id + ": " + lastError[0]);
+                                if (savedOk[0] + savedFail[0] == totalToSave) {
+                                    finishApiSave(savedOk[0], savedFail[0], lastError[0]);
+                                }
+                            });
+                }
+            }
+
+            @Override
+            public void onError(String message) {
+                if (isFinishing() || isDestroyed()) return;
+                b.btnSearchApi.setEnabled(true);
+                b.btnSearchApi.setText("לא מצאת? חפש ב-ScentRev");
+                Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    private void finishApiSave(int ok, int fail, String err) {
+        if (isFinishing() || isDestroyed()) return;
+        b.btnSearchApi.setEnabled(true);
+        b.btnSearchApi.setText("לא מצאת? חפש ב-ScentRev");
+        refresh();
+        if (fail > 0) {
+            Toast.makeText(MainActivity.this,
+                    "שמירה ב-Firebase נכשלה (" + err + ") — בדוק את ה-Rules של api_cache",
+                    Toast.LENGTH_LONG).show();
+        } else {
+            Toast.makeText(MainActivity.this,
+                    "נמצאו " + ok + " בשמים חדשים ונשמרו ב-Firebase",
+                    Toast.LENGTH_SHORT).show();
+        }
     }
 }

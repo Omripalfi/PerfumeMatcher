@@ -10,13 +10,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-/** בושם אחד: הנתונים מ-Firebase + חישוב עונות/שעות מתוך האקורדים + בדיקת התאמה לפילטרים. */
+/** בושם אחד: הנתונים מ-Firebase + עונות/שעות לתצוגה + חיפוש וסינון פשוטים (כן/לא). */
 public class Perfume implements Serializable {
     private static final long serialVersionUID = 4L;
 
     public static final String[] SEASONS = {"אביב", "קיץ", "סתיו", "חורף"};
 
-    // אקורד:אביב,קיץ,סתיו,חורף,ערב(+)/בוקר(-)  - כמה האקורד מתאים לכל עונה (0-10)
+    // טבלת תצוגה בלבד לעונות/זמן ביום (אקורד: אביב, קיץ, סתיו, חורף, ערב(+)/בוקר(-))
     private static final String TABLE = "citrus:6,9,2,1,-4;fresh:6,8,3,1,-4;aquatic:4,10,1,0,-4;marine:3,10,1,0,-3;ozonic:5,8,3,1,-3;salty:3,8,2,0,-2;tropical:5,9,1,0,-2;coconut:4,8,2,1,-1;fruity:7,7,4,1,-1;green:9,5,4,1,-3;herbal:7,5,5,2,-3;aromatic:6,4,6,3,-1;lavender:6,4,6,3,0;floral:9,5,4,1,-2;white floral:7,6,4,2,1;yellow floral:8,7,3,1,-2;rose:8,4,6,3,0;powdery:6,2,5,4,0;iris:6,2,6,4,0;violet:7,2,5,3,-1;tea:6,6,4,2,-3;musky:5,4,5,5,1;soft spicy:3,1,7,5,1;warm spicy:1,0,8,8,3;fresh spicy:5,5,4,2,-1;spicy:2,1,7,6,2;woody:4,3,7,5,0;earthy:3,1,9,5,0;mossy:3,1,8,5,0;patchouli:1,0,8,6,2;balsamic:1,0,7,8,2;amber:0,0,7,9,4;vanilla:2,1,7,9,3;sweet:4,2,6,7,2;caramel:1,0,6,8,3;honey:2,1,6,7,3;chocolate:0,0,6,8,3;cacao:0,0,6,8,3;coffee:0,0,7,8,3;almond:2,1,6,7,2;nutty:1,0,7,6,2;cinnamon:0,0,7,9,3;oud:0,0,6,9,5;leather:0,0,8,8,4;smoky:0,0,8,8,4;tobacco:0,0,8,9,5;animalic:1,0,5,6,4;rum:0,0,5,7,4;alcohol:0,0,5,6,4;lactonic:3,2,5,5,0;cherry:5,3,5,4,1;sour:5,5,5,2,-1;metallic:3,3,5,3,0;mineral:4,5,5,2,-1;camphor:4,3,5,3,0;terpenic:5,3,6,4,-1;conifer:3,2,7,4,-1;beeswax:3,1,6,5,0;aldehydic:5,3,5,3,0;tuberose:6,6,4,2,2;anis:2,0,7,6,2;whiskey:0,0,5,7,4;champagne:3,5,3,3,1;cannabis:3,3,6,3,1;wine:1,0,6,6,3;vodka:2,3,3,3,2;coca-cola:2,5,3,2,0;soapy:5,4,3,2,-2;sand:3,6,3,1,-1;savory:2,1,6,5,1;bitter:3,2,5,4,0;creamy:4,2,5,6,1;gourmand:1,0,6,8,3;oriental:0,0,7,9,4";
     private static final double[] WEIGHTS = {1.0, 0.85, 0.7, 0.55, 0.4};
     private static final Map<String, int[]> ACCORDS = new HashMap<>();
@@ -35,14 +35,10 @@ public class Perfume implements Serializable {
     public final int year, ratingCount;
     public final double rating;
     public final ArrayList<String> accords = new ArrayList<>();
-    public final float[] season = new float[4]; // 0-10 לכל עונה
+    public final float[] season = new float[4]; // 0-10 לכל עונה (לתצוגת הפסים)
     public float night;                          // שלילי = בוקר, חיובי = ערב
-    private final String wAcc, wTop, wMid, wBase; // התווים בטקסט לחיפוש מהיר (לפי איזור בפירמידה)
-    public transient int sRank;                  // התאמה לחיפוש טקסט: 4 שם מדויק ... 1 מכיל
+    private final String wAcc, wTop, wMid, wBase; // טקסט מנורמל לסינון פשוט לפי תו
     private transient String nameKey;
-    public transient int sim;                    // כמה דומה לבושם שפתוח (בשמים דומים)
-    public transient double match;               // ציון זמני (עונה/שעה) לשבירת שוויון
-    public transient double[] noteRank = new double[0]; // בולטות התווים לפי עדיפות, למיון
 
     private Perfume(String id, DataSnapshot s) {
         this.id = id;
@@ -72,7 +68,7 @@ public class Perfume implements Serializable {
         wMid = pad(m);
         wBase = pad(b);
 
-        // פרופיל עונות: ממוצע משוקלל של האקורדים (הראשון הכי חשוב)
+        // חישוב עונות/שעה לתצוגה מתוך האקורדים
         double[] sum = new double[5];
         double w = 0;
         for (int i = 0; i < accords.size() && i < WEIGHTS.length; i++) {
@@ -91,73 +87,43 @@ public class Perfume implements Serializable {
         return new Perfume(s.getKey(), s);
     }
 
-    /**
-     * בודק אם הבושם מתאים לפילטרים. מחזיר -1 אם לא, אחרת ציון התאמה לעונה/שעה (גבוה = מתאים יותר).
-     * הבושם חייב להכיל את כל התווים שנבחרו - כל תו שמוסיפים מצמצם את התוצאות.
-     * סדר התוצאות לפי התווים נקבע ב-noteProfile (עדיפות לפי הסדר), והציון הזה משמש רק לשבירת שוויון.
-     */
-    public double score(Set<Integer> seasons, int time, Set<String> genders, List<String> notes) {
-        if (!genders.isEmpty()) {
-            boolean ok = false;
-            for (String g : genders) if (g.equals(gender) || gender.equals("unisex")) ok = true;
-            if (!ok) return -1;
+    /** סינון פשוט (כן/לא) לפי מגדר, עונה, זמן ביום ותווים — בלי ציון ובלי שקלול. */
+    public boolean matchesFilters(Set<Integer> seasons, int time, Set<String> genders, List<String> notes) {
+        if (!genders.isEmpty() && !gender.equals("unisex") && !genders.contains(gender)) {
+            return false;
         }
-        for (String n : notes) if (noteWeight(n) == 0) return -1;
-
-        double sum = 0, weights = 0;
+        for (String n : notes) {
+            if (!hasNote(n)) return false;
+        }
         if (!seasons.isEmpty()) {
-            float best = 0;
-            for (int s : seasons) best = Math.max(best, season[s]);
-            if (best < 5) return -1;
-            sum += 0.6 * (best / 10);
-            weights += 0.6;
+            boolean seasonOk = false;
+            for (int s : seasons) {
+                if (season[s] >= 5) {
+                    seasonOk = true;
+                    break;
+                }
+            }
+            if (!seasonOk) return false;
         }
-        if (time != 0) {
-            double fit = 0.5 + (time == 2 ? night : -night) / 8.0;
-            fit = Math.max(0, Math.min(1, fit));
-            if (fit < 0.45) return -1;
-            sum += 0.4 * fit;
-            weights += 0.4;
-        }
-        return weights == 0 ? 0 : sum / weights;
+        if (time == 1 && night > 0.4f) return false;   // בוקר
+        if (time == 2 && night < -0.4f) return false;  // ערב
+        return true;
     }
 
-    /**
-     * כמה כל תו בולט בבושם, לפי סדר העדיפות של המשתמש (התו הראשון ברשימה הוא הראשון במערך).
-     * משמש למיון: קודם הבשמים שהתו הראשון בולט בהם, ובין שווים - השני, וכן הלאה.
-     */
-    public double[] noteProfile(List<String> notes) {
-        double[] r = new double[notes.size()];
-        for (int i = 0; i < r.length; i++) r[i] = noteWeight(notes.get(i));
-        return r;
-    }
-
-    /** כמה התו בולט בבושם: אקורד מרכזי (1) > בסיס > לב > ראש. 0 = אין. */
-    private double noteWeight(String t) {
+    /** בדיקה פשוטה אם התו מופיע באקורדים או בתווי הבושם. */
+    private boolean hasNote(String t) {
         String a = " " + t + " ", p = " " + t + "s ";
-        if (wAcc.contains(a) || wAcc.contains(p)) return 1;
-        if (wBase.contains(a) || wBase.contains(p)) return 0.9;
-        if (wMid.contains(a) || wMid.contains(p)) return 0.8;
-        if (wTop.contains(a) || wTop.contains(p)) return 0.65;
-        return 0;
+        return wAcc.contains(a) || wAcc.contains(p)
+                || wBase.contains(a) || wBase.contains(p)
+                || wMid.contains(a) || wMid.contains(p)
+                || wTop.contains(a) || wTop.contains(p);
     }
 
-    /** כמה בושם אחר דומה לזה: כל אקורד משותף = 3 נקודות, כל תו משותף = נקודה. */
-    public int similarity(Perfume o) {
-        int score = 0;
-        for (String a : accords) if (o.accords.contains(a)) score += 3;
-        String theirs = o.wTop + o.wMid + o.wBase;
-        for (String w : (wTop + wMid + wBase).trim().split(" +")) {
-            if (w.length() > 2 && theirs.contains(" " + w + " ")) score++;
-        }
-        return score;
-    }
-
-    /** מנרמל טקסט לחיפוש: אותיות קטנות, בלי ניקוד/מקפים/סימנים, רווחים בודדים. מהיר (בלי regex). */
+    /** מנרמל טקסט לחיפוש: אותיות קטנות, בלי ניקוד/מקפים/סימנים, רווחים בודדים. */
     public static String norm(String s) {
         boolean plain = true;
         for (int i = 0; i < s.length(); i++) if (s.charAt(i) > 127) { plain = false; break; }
-        if (!plain) {   // מוריד ניקוד מאותיות כמו é (רק כשצריך)
+        if (!plain) {
             s = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD);
         }
         StringBuilder sb = new StringBuilder(s.length());
@@ -178,33 +144,15 @@ public class Perfume implements Serializable {
         return sb.toString();
     }
 
-    /** מכין מראש את הטקסט לחיפוש (נקרא ברקע אחרי הטעינה כדי שההקלדה תהיה מהירה). */
+    /** מכין מראש את שם הבושם לחיפוש מהיר. */
     public void prepareSearch() {
         if (nameKey == null) nameKey = norm(name);
     }
 
-    /**
-     * התאמה לטקסט חיפוש (כבר מנורמל) לפי שם הבושם בלבד. -1 = לא מתאים.
-     * 4 = שם מדויק, 3 = השם מתחיל בטקסט, 2 = השם מכיל את הטקסט, 1 = כל המילים קיימות בשם.
-     */
-    public int searchRank(String q) {
-        String key = nameKey;
-        if (key == null) {
-            key = norm(name);
-            nameKey = key;
-        }
-        if (key.equals(q)) return 4;
-        if (key.startsWith(q)) return 3;
-        if (key.contains(q)) return 2;
-        int from = 0;
-        while (from < q.length()) {
-            int sp = q.indexOf(' ', from);
-            String token = sp < 0 ? q.substring(from) : q.substring(from, sp);
-            if (!token.isEmpty() && !key.contains(token)) return -1;
-            if (sp < 0) break;
-            from = sp + 1;
-        }
-        return 1;
+    /** חיפוש טקסט פשוט (כן/לא): האם שם הבושם מכיל את הטקסט שהוקלד (מנורמל). */
+    public boolean matchesSearch(String q) {
+        if (nameKey == null) nameKey = norm(name);
+        return nameKey.contains(q);
     }
 
     private static String pad(String s) {

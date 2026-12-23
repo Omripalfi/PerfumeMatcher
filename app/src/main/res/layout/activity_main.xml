@@ -154,6 +154,22 @@
                     android:layout_height="wrap_content"
                     app:singleLine="true" />
             </HorizontalScrollView>
+
+            <!-- כפתור חיפוש ב-ScentRev (מוצג כשמקלידים שם בחיפוש) -->
+            <Button
+                android:id="@+id/btnSearchApi"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="12dp"
+                android:layout_marginTop="4dp"
+                android:layout_marginEnd="12dp"
+                android:layout_marginBottom="4dp"
+                android:text="לא מצאת? חפש ב-ScentRev"
+                android:visibility="gone"
+                app:icon="@drawable/ic_search"
+                app:iconTint="@color/gold"
+                app:strokeColor="@color/gold" />
         </LinearLayout>
     </com.google.android.material.appbar.AppBarLayout>
 
